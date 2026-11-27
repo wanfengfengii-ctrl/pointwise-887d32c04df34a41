@@ -9,18 +9,21 @@ from screen.receipts import ScreenReceiptStore
 from storage import Problem, identifier
 
 
-def parse_plan(plan):
-    if not isinstance(plan, dict) or plan.keys() != {'seen', 'decision'}:
-        raise Problem(400, 'invalid_correction_plan')
-    if type(plan['seen']) is not int or plan['seen'] < 0 or plan['decision'] not in ('splice', 'supplement'):
-        raise Problem(400, 'invalid_correction_plan')
-    return plan
-
-
-def default_plan(original, revision):
-    old_first, new_first = original.fragments[0], revision.fragments[0]
-    same = (old_first.fragment, old_first.text) == (new_first.fragment, new_first.text)
-    return {'seen': 1, 'decision': 'splice' if same else 'supplement'}
+def decide_correction(prefix, revision):
+    """以屏端实显历史为准，按实显顺序逐位核对片标识和文字。"""
+    seen = len(prefix)
+    decision = 'splice'
+    for index, displayed in enumerate(prefix):
+        if index >= len(revision.fragments):
+            seen = index
+            decision = 'supplement'
+            break
+        target = revision.fragments[index]
+        if (displayed.fragment, displayed.text) != (target.fragment, target.text):
+            seen = index + 1
+            decision = 'supplement'
+            break
+    return {'seen': seen, 'decision': decision}
 
 
 def record_correction(db, data):
@@ -31,8 +34,6 @@ def record_correction(db, data):
         raise Problem(400, 'invalid_installation')
     revision = FrozenRevision.from_dict(data.get('revision'))
     command.update(installation=installation, text=text, revision=revision.to_dict())
-    if 'plan' in data:
-        command['plan'] = parse_plan(data['plan'])
     session, cue, operation = command['session'], command['cue'], command['operation']
     receipts = ScreenReceiptStore(db)
     existing = receipts.get(session, operation)
@@ -53,13 +54,17 @@ def record_correction(db, data):
             raise Problem(409, 'cue_not_started')
     except Problem as error:
         return receipts.record('correction', command, error=error.code)
-    plan = command.get('plan')
-    if plan is None:
-        plan = default_plan(playback.revision, revision)
+    plan = decide_correction(prefix, revision)
     if plan['decision'] == 'splice':
-        updated = replace(playback, revision=revision, correction=operation)
+        updated = replace(
+            playback, revision=revision, correction=operation,
+            generation=playback.generation + 1,
+        )
     else:
-        updated = replace(playback, correction=operation, supplement={'operation': operation, 'text': text})
+        updated = replace(
+            playback, correction=operation, generation=playback.generation + 1,
+            supplement={'operation': operation, 'text': text},
+        )
     store.save(installed, cue, updated)
     return receipts.record('correction', command, details={
         'decision': plan['decision'], 'cue': cue, 'issue': command['issue'],

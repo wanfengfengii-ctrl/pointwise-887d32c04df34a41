@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 
 from screen.history import ScreenHistory
 from screen.install import read_installed_program
@@ -34,15 +34,6 @@ class DisplayCommand:
         return cls(**fields)
 
 
-def presentation_source(installed, playback, command):
-    if command.frozen == playback.revision.frozen:
-        return playback
-    original = installed.revision_for(command.cue)
-    if command.kind == 'fragment' and command.frozen == original.frozen:
-        return replace(playback, revision=original)
-    raise Problem(409, 'stale_display')
-
-
 def present_next(db, command):
     raw = asdict(command)
     receipts = ScreenReceiptStore(db)
@@ -55,7 +46,8 @@ def present_next(db, command):
             raise Problem(409, 'stale_installation')
         store = PlaybackStore(db)
         playback = store.get(installed, command.cue)
-        playback = presentation_source(installed, playback, command)
+        if command.frozen != playback.revision.frozen or command.generation != playback.generation:
+            raise Problem(409, 'stale_display')
         candidate = next_display_candidate(playback)
         if (
             candidate is None

@@ -11,10 +11,12 @@ class CuePlayback:
     position: int = 0
     correction: str | None = None
     supplement: dict | None = None
+    generation: int = 0
 
     def cursor(self):
         return {
-            'frozen': self.revision.frozen, 'position': self.position, 'supplement': self.supplement,
+            'frozen': self.revision.frozen, 'position': self.position,
+            'supplement': self.supplement, 'generation': self.generation,
         }
 
     def advance(self):
@@ -45,11 +47,12 @@ class PlaybackStore:
         data = json.loads(row['playback'])
         return CuePlayback(
             FrozenRevision.from_dict(data['revision']), data['position'],
-            data.get('correction'), data['supplement'],
+            data.get('correction'), data['supplement'], data.get('generation', 0),
         )
 
     def save(self, installed, cue, playback):
-        data = {**playback.cursor(), 'revision': playback.revision.to_dict(), 'correction': playback.correction}
+        data = {**playback.cursor(), 'revision': playback.revision.to_dict(),
+                'correction': playback.correction}
         self.db.execute(
             '''INSERT INTO screen_playback VALUES (?, ?, ?, ?)
                ON CONFLICT(session, installation, cue) DO UPDATE SET playback = excluded.playback''',
