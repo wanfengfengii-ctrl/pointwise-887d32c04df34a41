@@ -197,3 +197,85 @@ class ShowTests(BoothTest):
         ])
         self.assertEqual([row['frozen'] for row in self.post('/seal', operation='H1')['ledger']['entries']],
                          [row['frozen'] for row in rows])
+
+    def test_late_display_receipt_keeps_correction(self):
+        # 错播原因：旧片 B（左转）已上屏但回包丢失，勘误按实显历史裁决为 supplement；
+        # 重开后迟收的旧代实显回执不能撤掉已成立的勘误，领播仍按勘误游标走完原尾和补句。
+        origins = self.prepare()
+        new = self.freeze('R1')
+        self.step('N1')
+        self.controls.discard_reply('/present', 'N2')
+        self.assertEqual(self.step('N2')['status'], 'pending')
+        self.assertEqual(self.screen('/audience', query={'session': self.session})['text'], '左转')
+        self.controls.discard_reply('/correct', 'E')
+        self.assertEqual(self.correct(new)['status'], 'pending')
+        self.reopen()
+        decision = self.status('E')
+        self.assertEqual((decision['decision'], decision['prefix_sequences']), ('supplement', [1, 2]))
+        late = self.status('N2')
+        self.assertEqual((late['status'], late['display']['text'], late['display']['frozen']),
+                         ('applied', '左转', origins['C']))
+        next_one = self.step('N3')
+        self.assertEqual((next_one['display']['fragment'], next_one['display']['text']), ('C', '进厅'))
+        supplement = self.step('N4')
+        self.assertEqual(supplement['display']['correction'], 'E')
+        self.assert_problem(409, 'cue_finished', self.step, 'N5')
+        self.step('K1', 'K')
+        self.step('K2', 'K')
+        rows = self.assert_projection([
+            ('A', '请', origins['C']), ('B', '左转', origins['C']), ('C', '进厅', origins['C']),
+            ('E', self.notice, origins['C']), ('F', '灯光', origins['K']), ('G', '放映', origins['K']),
+        ])
+        sealed = self.post('/seal', operation='H1')
+        self.assertEqual([row['text'] for row in sealed['ledger']['entries']],
+                         [row['text'] for row in rows])
+        self.assertEqual(sealed['ledger']['entries'][3]['origin']['corrected_frozen'], new)
+
+    def test_supplement_survives_delayed_old_display(self):
+        # 错播原因：勘误已在屏端按实显 A 片裁决为 supplement 后，暂扣的旧片 B（左转）
+        # 迟到上屏会把播放拉回原稿并挤掉补句 E。修复后旧代指令按 generation 拒收。
+        origins = self.prepare()
+        new = self.freeze('R2')
+        self.step('N1')
+        arrived, resume = self.controls.pause_request('/present', 'OLD')
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            delayed = worker.submit(self.step, 'OLD')
+            try:
+                self.assertTrue(arrived.wait(4), 'old display did not reach screen')
+                self.controls.discard_reply('/correct', 'E')
+                self.assertEqual(self.correct(new)['status'], 'pending')
+                self.assert_problem(409, 'correction_pending', self.step, 'WAIT')
+                self.assertEqual(self.step('K1', 'K')['display']['text'], '灯光')
+            finally:
+                resume.set()
+            self.assert_problem(409, 'stale_display', delayed.result, timeout=5)
+        self.reopen()
+        decision = self.status('E')
+        self.assertEqual((decision['decision'], decision['prefix_sequences']), ('supplement', [1]))
+        self.assertEqual(self.status('OLD')['status'], 'rejected')
+        self.assertEqual(self.correct(new), decision)
+        for operation in ('N2', 'N3', 'N4'):
+            self.step(operation)
+        self.step('K2', 'K')
+        # 实测画面：原稿尾片 B、C 播完后只补一条勘误短句 E，迟到旧片 B 未上屏。
+        rows = self.assert_projection([
+            ('A', '请', origins['C']), ('F', '灯光', origins['K']), ('B', '左转', origins['C']),
+            ('C', '进厅', origins['C']), ('E', self.notice, origins['C']),
+            ('G', '放映', origins['K']),
+        ])
+        self.assertTrue(self.snapshot()['finished'])
+        sealed = self.post('/seal', operation='H1')
+        ledger = sealed['ledger']['entries']
+        self.assertEqual([row['text'] for row in ledger],
+                         ['请', '灯光', '左转', '进厅', self.notice, '放映'])
+        self.assertEqual(ledger[4]['origin'], {
+            'kind': 'supplement', 'frozen': origins['C'], 'revision': 'R0',
+            'correction': 'E', 'corrected_frozen': new,
+        })
+        scenario('V9.supplement_delayed_old_display',
+                 {'prefix': ['A', '请'], 'replacement': new, 'parked': ['B', '左转']},
+                 'supplement', decision['decision'],
+                 ['请', '灯光', '左转', '进厅', self.notice, '放映'],
+                 [row['text'] for row in rows],
+                 ['screen/correction.py', 'screen/present.py', 'screen/playback.py'],
+                 '勘误先成立时迟到旧片按代际拒收，原稿尾片播完后仅出画一次补句')
