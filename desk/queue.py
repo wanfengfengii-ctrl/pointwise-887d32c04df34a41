@@ -36,14 +36,6 @@ class LeadQueue:
         ).fetchone()
         return None if row is None else json.loads(row['cursor'])
 
-    def plan_correction(self, session, installation, cue, original, revision):
-        cursor = self._cursor(session, installation, cue)
-        issued = FrozenRevisionStore(self.db).get(original)
-        seen = 0 if cursor is None else min(cursor['position'], len(issued.fragments))
-        old_prefix = [(part.fragment, part.text) for part in issued.fragments[:seen]]
-        new_prefix = [(part.fragment, part.text) for part in revision.fragments[:seen]]
-        return {'seen': seen, 'decision': 'splice' if old_prefix == new_prefix else 'supplement'}
-
     def next_fragment(self, session, cue, operation):
         confirmed, initial = self.location(session, cue)
         installation = confirmed['installation']
@@ -53,9 +45,10 @@ class LeadQueue:
                     raise Problem(409, 'correction_pending')
         cursor = self._cursor(session, installation, cue)
         if cursor is None:
-            cursor = {'frozen': initial, 'position': 0, 'supplement': None}
+            cursor = {'frozen': initial, 'position': 0, 'supplement': None, 'generation': 0}
         frozen = FrozenRevisionStore(self.db).get(cursor['frozen'])
         position = cursor['position']
+        generation = cursor.get('generation', 0)
         kind = 'fragment'
         if position < len(frozen.fragments):
             fragment = frozen.fragments[position].fragment
@@ -67,7 +60,7 @@ class LeadQueue:
         return {
             'session': session, 'operation': operation, 'cue': cue,
             'issue': confirmed['issue'], 'installation': installation,
-            'frozen': frozen.frozen, 'generation': 0, 'position': position,
+            'frozen': frozen.frozen, 'generation': generation, 'position': position,
             'kind': kind, 'fragment': fragment,
         }
 
@@ -78,15 +71,19 @@ class LeadQueue:
         cursor = {
             'frozen': display['frozen'], 'position': outcome['position'],
             'supplement': None if prior is None else prior['supplement'],
+            'generation': 0 if prior is None else prior.get('generation', 0),
         }
         self._accept(session, installation, cue, cursor)
 
-    def accept_correction(self, outcome, plan):
-        splice = plan['decision'] == 'splice'
+    def accept_correction(self, outcome):
+        splice = outcome['decision'] == 'splice'
+        prior = self._cursor(outcome['session'], outcome['installation'], outcome['cue'])
+        generation = 0 if prior is None else prior.get('generation', 0)
         cursor = {
             'frozen': outcome['new_frozen'] if splice else outcome['original_frozen'],
             'position': outcome['position'],
             'supplement': None if splice else {'operation': outcome['operation'], 'text': outcome['text']},
+            'generation': generation + 1,
         }
         self._accept(outcome['session'], outcome['installation'], outcome['cue'], cursor, correction=True)
 
@@ -94,7 +91,12 @@ class LeadQueue:
         current = self._cursor(session, installation, cue)
         if current is not None:
             incoming, observed = cursor['position'], current['position']
-            if incoming < observed or (incoming == observed and not correction):
+            incoming_generation = cursor.get('generation', 0)
+            observed_generation = current.get('generation', 0)
+            if incoming_generation != observed_generation:
+                if incoming_generation < observed_generation:
+                    return
+            elif incoming < observed or (incoming == observed and not correction):
                 return
         self.db.execute(
             '''INSERT INTO lead_positions VALUES (?, ?, ?, ?)

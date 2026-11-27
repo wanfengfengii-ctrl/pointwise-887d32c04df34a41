@@ -14,16 +14,15 @@ def submit_correction(desk, session, cue, operation, frozen, text):
         if request is None:
             desk.ensure_open(db, session)
             queue = LeadQueue(db)
-            confirmed, original = queue.location(session, cue)
+            confirmed, _original = queue.location(session, cue)
             revision = FrozenRevisionStore(db).get(frozen)
             if revision.cue != cue:
                 raise Problem(409, 'wrong_revision_cue')
             installation = confirmed['installation']
-            plan = queue.plan_correction(session, installation, cue, original, revision)
             command = {
                 'session': session, 'cue': cue, 'operation': operation, 'text': text,
                 'issue': confirmed['issue'], 'installation': installation,
-                'revision': revision.to_dict(), 'plan': plan,
+                'revision': revision.to_dict(),
             }
             request = requests.bind(session, operation, 'correction', params, command)
         else:
@@ -39,4 +38,4 @@ def accept_correction_outcome(db, request, outcome):
         or outcome['installation'] != request.command['installation']
     ):
         raise Problem(502, 'invalid_correction_receipt')
-    LeadQueue(db).accept_correction(outcome, request.command['plan'])
+    LeadQueue(db).accept_correction(outcome)
